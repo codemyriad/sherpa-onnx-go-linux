@@ -1,7 +1,7 @@
-# Build the Cassini arm64 C API library natively on an arm64 runner with the
+# Build the Cassini arm64 and amd64 C API libraries, each on its own runner, with the
 # same scripts/build-native.sh and Bookworm base as scripts/Dockerfile.native,
 # check its linkage, then probe it through the stock Go wrapper on the runner.
-name: Cassini native arm64
+name: Cassini native
 
 on:
   workflow_dispatch:
@@ -11,6 +11,10 @@ on:
       - .github/workflows/cassini-native-arm64.yml
       - scripts/build-native.sh
       - scripts/cassini-probe/**
+      - scripts/patches/**
+      - scripts/speaker-memory-probe.c
+  pull_request:
+    branches: [v1.13.7-cassini]
 
 defaults:
   run:
@@ -21,7 +25,13 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: arm64, runner: ubuntu-24.04-arm, machine: aarch64, triplet: aarch64-unknown-linux-gnu}
+          - {arch: amd64, runner: ubuntu-24.04, machine: x86_64, triplet: x86_64-unknown-linux-gnu}
+    runs-on: ${{ matrix.runner }}
     # Bookworm (glibc 2.36, GCC 12), as scripts/Dockerfile.native; Go for the probe.
     container: golang:1.24-bookworm
     timeout-minutes: 90
@@ -35,11 +45,11 @@ jobs:
       - name: Install build prerequisites
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates unzip git binutils
+          apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates unzip git binutils patch zstd
 
       - name: Build libsherpa-onnx-c-api.so
         run: |
-          test "$(uname -m)" = aarch64
+          test "$(uname -m)" = ${{ matrix.machine }}
           CASSINI_NATIVE_BUILD_JOBS=$(nproc) scripts/build-native.sh cpu "$OUT" "$WORK"
           cat "$OUT/cassini-native-buildinfo.txt"
           sha256sum "$OUT"/*.so
@@ -48,7 +58,8 @@ jobs:
         run: |
           lib=$OUT/libsherpa-onnx-c-api.so
           readelf -d "$lib" | tee "$OUT/readelf.txt"
-          needed=$(readelf -d "$lib" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort | tr '\n' ' ')
+          # x86-64 may also name the loader itself.
+          needed=$(readelf -d "$lib" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | grep -v '^ld-linux' | sort | tr '\n' ' ')
           test "$needed" = "libc.so.6 libgcc_s.so.1 libm.so.6 libonnxruntime.so libstdc++.so.6 "
           readelf -d "$lib" | grep RUNPATH | grep -F '[$ORIGIN:'
           glibc=$(objdump -T "$lib" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
@@ -56,7 +67,7 @@ jobs:
           test "$(printf '%s\nGLIBC_2.34\n' "$glibc" | sort -V | tail -1)" = GLIBC_2.34
           grep -aq '1.13.7+cassini-parakeet-v3-reference-v1.nemotron-diarization-v2.parakeet-ultra-v1' "$lib"
           # ONNX Runtime comes from the pinned archive and must be unchanged.
-          cmp "$OUT/libonnxruntime.so" lib/aarch64-unknown-linux-gnu/libonnxruntime.so
+          cmp "$OUT/libonnxruntime.so" lib/${{ matrix.triplet }}/libonnxruntime.so
 
       - name: Fetch pinned models and sample
         run: |
@@ -75,9 +86,29 @@ jobs:
           fetch $ultra/joiner.int8.onnx "$MODELS/ultra-int8/joiner.int8.onnx" 8a71aaccfdba3d451775507a889afd2257d2e754463fd81095a8c8f290f924c2
           fetch $ultra/tokens.txt "$MODELS/ultra-int8/tokens.txt" d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d
 
+      - name: Probe the speaker memory against the released library
+        run: |
+          fetch() { curl --fail --location --retry 3 -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          cd "$MODELS"
+          fetch https://dist.gocassini.com/models/files/794720a59892189484d38a186d2b350018b4194cae55292f501b2849d6313290/model.int8.onnx.zst speakers.onnx.zst 794720a59892189484d38a186d2b350018b4194cae55292f501b2849d6313290
+          zstd -dqf speakers.onnx.zst -o speakers.onnx
+          echo "47c221ea9b4d4e7f6c108bd098e769bc706cdc986c29f6133c93cae335fe6779  speakers.onnx" | sha256sum -c -
+          fetch https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/0-four-speakers-zh.wav four.wav bedf036caed208386c67b4ef4b11f83d74dd0d420b102163a1c33cd09cde7010
+          cd "$GITHUB_WORKSPACE"
+          released=$PWD/lib/${{ matrix.triplet }}
+          mkdir -p "$WORK/include/sherpa-onnx/c-api"
+          cp c-api.h "$WORK/include/sherpa-onnx/c-api/"
+          gcc -std=gnu11 -O1 -Wall -Werror -I"$WORK/include" scripts/speaker-memory-probe.c -o "$WORK/speakers" -ldl
+          "$WORK/speakers" "$released" whole "$MODELS/speakers.onnx" "$MODELS/four.wav" > "$WORK/released.txt"
+          "$WORK/speakers" "$OUT" whole "$MODELS/speakers.onnx" "$MODELS/four.wav" > "$WORK/new.txt"
+          test -s "$WORK/released.txt"
+          diff "$WORK/released.txt" "$WORK/new.txt"
+          "$WORK/speakers" "$OUT" memory "$MODELS/speakers.onnx" "$MODELS/four.wav" 2>&1 | tee "$OUT/speakers.log"
+          grep -qx PASS "$OUT/speakers.log"
+
       - name: Probe through the stock Go wrapper
         run: |
-          cp "$OUT/libsherpa-onnx-c-api.so" lib/aarch64-unknown-linux-gnu/
+          cp "$OUT/libsherpa-onnx-c-api.so" lib/${{ matrix.triplet }}/
           cd scripts/cassini-probe
           go build -buildvcs=false -o "$OUT/cassini-probe" .
           "$OUT/cassini-probe" "$MODELS/en.wav" "$MODELS/v3-int8" "$MODELS/ultra-int8" 2>&1 | tee "$OUT/probe.log"
@@ -85,7 +116,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: cassini-native-arm64
+          name: cassini-native-${{ matrix.arch }}
           path: |
             /tmp/cassini-native/out/libsherpa-onnx-c-api.so
             /tmp/cassini-native/out/libonnxruntime.so
@@ -93,4 +124,5 @@ jobs:
             /tmp/cassini-native/out/cassini-native-inputs.sha256
             /tmp/cassini-native/out/readelf.txt
             /tmp/cassini-native/out/probe.log
+            /tmp/cassini-native/out/speakers.log
           if-no-files-found: error
