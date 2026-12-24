@@ -7,7 +7,7 @@ if ! command -v sha256sum >/dev/null; then
   sha256sum() { shasum -a 256 "$@"; }
 fi
 if [[ ${1:-} == --fingerprint ]]; then
-  (cd "$here" && sha256sum build-native.sh) | sha256sum | cut -d' ' -f1
+  (cd "$here" && sha256sum build-native.sh patches/*.patch) | sha256sum | cut -d' ' -f1
   exit 0
 fi
 [[ $# -ge 3 ]] || { echo 'usage: build-native.sh cpu|cuda OUTPUT_LIB_DIR WORK_DIR [CMake options...]' >&2; exit 2; }
@@ -23,7 +23,7 @@ esac
 if [[ $backend == cuda && ( $(uname -s) != Linux || $(uname -m) != x86_64 ) ]]; then
   echo 'Cassini CUDA packages support x86_64 only.' >&2; exit 1
 fi
-for tool in cmake curl tar sha256sum; do
+for tool in cmake curl tar patch sha256sum; do
   command -v "$tool" >/dev/null || { echo "Missing build prerequisite: $tool" >&2; exit 1; }
 done
 version=1.13.7
@@ -57,6 +57,11 @@ build_dir=$work/build-$key
 if [[ ! -f $source_dir/.cassini-extracted ]]; then
   mkdir -p "$source_dir"
   tar -xzf "$archive" -C "$source_dir" --strip-components=1
+  # Zirmeto Android's and iOS's patches: Sortformer can keep its speaker memory
+  # between calls, and the C API offers it.
+  for change in streaming-diarization streaming-diarization-c-api; do
+    patch -d "$source_dir" -p1 --fuzz=0 < "$here/patches/$change.patch"
+  done
   touch "$source_dir/.cassini-extracted"
 fi
 # Keep the dynamic-loader token literal for relocatable sibling libraries.
@@ -79,7 +84,7 @@ if [[ -z $ort ]]; then echo 'Pinned ONNX Runtime library missing from build depe
 cp -L "$(dirname "$ort")"/libonnxruntime*."$extension"* "$output/"
 if [[ $backend == cuda ]]; then test -f "$output/libonnxruntime_providers_cuda.so"; fi
 printf '%s\n' "$fingerprint" > "$output/cassini-native-inputs.sha256"
-printf 'sherpa=%s\nfrontend=+cassini-parakeet-v3-reference-v1\ndiarization=nemotron-diarization-v2\nultra=parakeet-ultra-v1\nbackend=%s\nsource_commit=%s\nsource_sha256=%s\n' \
+printf 'sherpa=%s\nfrontend=+cassini-parakeet-v3-reference-v1\ndiarization=nemotron-diarization-v2\nspeaker_memory=streaming-diarization\nultra=parakeet-ultra-v1\nbackend=%s\nsource_commit=%s\nsource_sha256=%s\n' \
   "$version" "$backend" "$source_commit" "$source_sha" > "$output/cassini-native-buildinfo.txt"
 
 printf 'onnxruntime_identity=%s\n' "$ort_identity" >> "$output/cassini-native-buildinfo.txt"
