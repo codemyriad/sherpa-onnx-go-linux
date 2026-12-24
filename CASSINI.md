@@ -1,5 +1,21 @@
 # Cassini release maintenance
 
+`v1.13.7-cassini.9` adds speaker memory to the amd64 and arm64 C API. Speaker
+detection can now process a recording piece by piece and keep the same speaker
+numbers. Four functions are new; `c-api.h` declares them:
+`SherpaOnnxOfflineSpeakerDiarizationProcessStreamingChunk`,
+`…SaveStreamingState`, `…RestoreStreamingState` and `…DestroyStreamingState`.
+Existing functions, the native version string, the Go wrapper, ONNX Runtime, the
+C++ wrappers and the arm32 binaries are unchanged from `.8`.
+
+The source is still `0c2ee3f3`, with the two patches in `scripts/patches` that
+Zirmeto for iOS and Android use. `.github/workflows/cassini-native-arm64.yml`
+builds each library natively in `golang:1.24-bookworm` (run 51421686219) and
+checks it: a normal speaker call gives the same turns as `.8`, a public recording
+of four speakers keeps four numbers when read 14 seconds at a time, saved memory
+continues exactly in another instance, and both Parakeet models still give the
+full sample sentence. CUDA and macOS packages are not part of this release.
+
 `v1.13.7-cassini.8` is `.7` with only the arm64 C API library replaced by a
 native arm64 build; every other library, the Go source and the header are
 byte-identical to `.7` (the release adds only the workflow and probe below). The source, native version and behavior are those of
